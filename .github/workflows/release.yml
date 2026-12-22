@@ -28,5 +28,6 @@ jobs:
       - name: Add artifacts to release
         run: |
           gh release upload ${{ github.event.workflow_run.head_branch }} tanmatsu.zip
+          gh release upload ${{ github.event.workflow_run.head_branch }} hackaday2025.zip
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,29 +7,26 @@
 #include "bsp/input.h"
 #include "bsp/led.h"
 #include "bsp/power.h"
-#include "custom_certificates.h"
+#include "bsp/storage.h"
+#include "bsp/usb_device.h"
 #include "driver/gpio.h"
-#include "driver/sdmmc_host.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_types.h"
 #include "esp_log.h"
-#include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/gpio_types.h"
 #include "hal/lcd_types.h"
 #include "nvs_flash.h"
+#include "pax_codecs.h"
 #include "pax_fonts.h"
 #include "pax_gfx.h"
 #include "pax_text.h"
 #include "pax_types.h"
 #include "portmacro.h"
-#include "sd_pwr_ctrl.h"
-#include "sd_pwr_ctrl_by_on_chip_ldo.h"
-#include "sdmmc_cmd.h"
 #include "tinyusb.h"
-#include "usb_mode.h"
-#include "wear_levelling.h"
+#include "tinyusb_default_config.h"
+#include "tinyusb_msc.h"
 
 static char const TAG[] = "main";
 
@@ -57,16 +55,6 @@ static void blit(void) {
     esp_err_t res = bsp_display_blit(0, 0, display_h_res, display_v_res, pax_buf_get_pixels(&fb));
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "Failed to blit to display: %d", res);
-    }
-}
-
-static void display_message(const char* message) {
-    if (pax_buf_get_width(&fb) > 0) {
-        pax_background(&fb, BLACK);
-        pax_draw_text(&fb, WHITE, pax_font_sky_mono, 16, 0, 0, message);
-        blit();
-    } else {
-        ESP_LOGI(TAG, "Message: %s", message);
     }
 }
 
@@ -106,202 +94,397 @@ static uint8_t const msc_fs_configuration_desc[] = {
     TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, 0, EDPT_MSC_OUT, EDPT_MSC_IN, 64),
 };
 
+#define USB_STRING_LENGTH 32
+static char usb_manufacturer[USB_STRING_LENGTH] = "Nicolai Electronics";  // Replaced by the BSP device manufacturer
+static char usb_product[USB_STRING_LENGTH]      = "USB disk drive";       // Replaced by the BSP device name
+
 static char const* string_desc_arr[] = {
     (const char[]){0x09, 0x04},  // 0: language = English
-    "Nicolai Electronics",       // 1: Manufacturer
-    "Tanmatsu Storage",          // 2: Product
+    usb_manufacturer,            // 1: Manufacturer
+    usb_product,                 // 2: Product
     "123456789ABC",              // 3: Serial number
 };
 
 /******************************************************************************/
 
-#if defined(CONFIG_BSP_TARGET_TANMATSU) || defined(CONFIG_BSP_TARGET_KONSOOL)
-
-// LUN 0: SD card, LUN 1: internal flash (locfd partition)
+// LUN 0: SD card (if supported by the board), LUN 1: internal flash (locfd partition)
 static sdmmc_card_t* s_card      = NULL;
 static wl_handle_t   s_wl_handle = WL_INVALID_HANDLE;
 
-/* TinyUSB MSC callbacks ******************************************************/
+/* Storage and USB host state *************************************************/
 
-uint8_t tud_msc_get_maxlun_cb(void) {
-    return 2;  // LUN count → TinyUSB sends (2-1)=1 to host → exposes LUN 0 (SD) and LUN 1 (flash)
-}
+typedef enum {
+    STORAGE_PENDING = 0,  // Not initialized (yet)
+    STORAGE_UNAVAILABLE,  // Initialization failed
+    STORAGE_AVAILABLE,    // Initialized and exposed to the USB host
+} storage_state_t;
 
-void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor_id[8], uint8_t product_id[16], uint8_t product_rev[4]) {
-    memcpy(vendor_id, "Tanmatsu", 8);
-    memcpy(product_rev, "1.0 ", 4);
-    if (lun == 0) {
-        memcpy(product_id, "SD Card         ", 16);
-    } else {
-        memcpy(product_id, "Internal Flash  ", 16);
+typedef struct {
+    bsp_storage_type_t type;
+    uint8_t const*     icon_png;
+    uint8_t const*     icon_png_end;
+    bool               supported;  // Supported by the board, the icon is only shown if supported
+    storage_state_t    state;
+    int                lun;        // MSC logical unit number, -1 if not exposed to the USB host
+    pax_buf_t          icon;       // Icon in color
+    pax_buf_t          icon_grey;  // Greyed out icon
+    bool               icon_loaded;
+} storage_t;
+
+extern uint8_t const sd64_png_start[] asm("_binary_sd64_png_start");
+extern uint8_t const sd64_png_end[] asm("_binary_sd64_png_end");
+extern uint8_t const chip64_png_start[] asm("_binary_chip64_png_start");
+extern uint8_t const chip64_png_end[] asm("_binary_chip64_png_end");
+
+enum {
+    STORAGE_SDCARD = 0,
+    STORAGE_INTERNAL,
+    STORAGE_COUNT,
+};
+
+static storage_t storages[STORAGE_COUNT] = {
+    [STORAGE_SDCARD] =
+        {
+            .type         = BSP_STORAGE_TYPE_SDCARD,
+            .icon_png     = sd64_png_start,
+            .icon_png_end = sd64_png_end,
+            .lun          = -1,
+        },
+    [STORAGE_INTERNAL] =
+        {
+            .type         = BSP_STORAGE_TYPE_INTERNAL,
+            .icon_png     = chip64_png_start,
+            .icon_png_end = chip64_png_end,
+            .lun          = -1,
+        },
+};
+
+// USB host state, updated from the TinyUSB task
+//
+// A USB mass storage device can't see filesystem mounts, so whether the host uses a LUN is derived from
+// the SCSI commands it sends:
+// - Hosts like Linux and macOS lock removable media while it is open (mounted) by sending PREVENT ALLOW
+//   MEDIUM REMOVAL with "prevent" set, and unlock it again (unmount) with "prevent" cleared. Once a host
+//   has locked a LUN, the lock state is used.
+// - For other hosts the LUN counts as in use unless the host ejected it with START STOP UNIT. Any read or
+//   write after an eject (the media is still reported as present) means the host uses it again.
+#define MAX_LUNS 2
+static volatile bool       usb_host_connected          = false;  // Configured by the host and not suspended
+static volatile bool       lun_ejected[MAX_LUNS]       = {false};
+static volatile bool       lun_locked[MAX_LUNS]        = {false};  // Media removal prevented by the host
+static volatile bool       lun_lock_used[MAX_LUNS]     = {false};  // The host has locked the media at least once
+static volatile TickType_t lun_last_activity[MAX_LUNS] = {0};
+
+static void usb_event_callback(tinyusb_event_t* event, void* arg) {
+    switch (event->id) {
+        case TINYUSB_EVENT_ATTACHED:
+            for (int lun = 0; lun < MAX_LUNS; lun++) {
+                lun_ejected[lun]   = false;
+                lun_locked[lun]    = false;
+                lun_lock_used[lun] = false;
+            }
+            usb_host_connected = true;
+            break;
+        case TINYUSB_EVENT_RESUMED:
+            usb_host_connected = true;
+            break;
+        case TINYUSB_EVENT_DETACHED:
+        case TINYUSB_EVENT_SUSPENDED:  // Also reported when the cable is unplugged, VBUS isn't monitored
+            usb_host_connected = false;
+            break;
+        default:
+            break;
     }
 }
 
-bool tud_msc_test_unit_ready_cb(uint8_t lun) {
-    if (lun == 0) {
-        if (s_card == NULL) {
-            tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
-            return false;
+// The TinyUSB MSC class driver provides weak versions of these callbacks, esp_tinyusb doesn't implement them
+
+static void lun_accessed(uint8_t lun) {
+    if (lun < MAX_LUNS) {
+        lun_last_activity[lun] = xTaskGetTickCount();
+        lun_ejected[lun]       = false;
+    }
+}
+
+void tud_msc_read10_complete_cb(uint8_t lun) {
+    lun_accessed(lun);
+}
+
+void tud_msc_write10_complete_cb(uint8_t lun) {
+    lun_accessed(lun);
+}
+
+// Called for every completed SCSI command other than READ(10) and WRITE(10)
+void tud_msc_scsi_complete_cb(uint8_t lun, uint8_t const scsi_cmd[16]) {
+    if (lun >= MAX_LUNS) {
+        return;
+    }
+    if (scsi_cmd[0] == SCSI_CMD_START_STOP_UNIT) {
+        scsi_start_stop_unit_t const* cmd = (scsi_start_stop_unit_t const*)scsi_cmd;
+        if (cmd->load_eject) {
+            lun_ejected[lun] = !cmd->start;  // Ejected (or loaded again) by the host
         }
-        return true;
-    }
-    if (s_wl_handle == WL_INVALID_HANDLE) {
-        tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
-        return false;
-    }
-    return true;
-}
-
-void tud_msc_capacity_cb(uint8_t lun, uint32_t* block_count, uint16_t* block_size) {
-    if (lun == 0) {
-        *block_count = s_card->csd.capacity;
-        *block_size  = s_card->csd.sector_size;
-    } else {
-        size_t sz    = wl_sector_size(s_wl_handle);
-        *block_size  = (uint16_t)sz;
-        *block_count = (uint32_t)(wl_size(s_wl_handle) / sz);
+    } else if (scsi_cmd[0] == SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL) {
+        scsi_prevent_allow_medium_removal_t const* cmd = (scsi_prevent_allow_medium_removal_t const*)scsi_cmd;
+        lun_locked[lun]                                = cmd->prohibit_removal & 1;
+        if (lun_locked[lun]) {
+            lun_lock_used[lun] = true;
+            lun_ejected[lun]   = false;
+        }
     }
 }
 
-int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
-    if (lun == 0) {
-        uint32_t sector_size = s_card->csd.sector_size;
-        uint32_t start       = lba + offset / sector_size;
-        uint32_t count       = bufsize / sector_size;
-        if (sdmmc_read_sectors(s_card, buffer, start, count) != ESP_OK) return -1;
-    } else {
-        size_t sector_size = wl_sector_size(s_wl_handle);
-        size_t addr        = (size_t)lba * sector_size + offset;
-        if (wl_read(s_wl_handle, addr, buffer, bufsize) != ESP_OK) return -1;
+/* Status screen **************************************************************/
+
+#define ICON_SIZE        64
+#define ICON_MARGIN      4  // Space between the icon and the activity border
+#define ICON_BORDER      4  // Width of the activity border
+#define ICON_SLOT        (ICON_SIZE + 2 * (ICON_MARGIN + ICON_BORDER))
+#define ICON_SPACING     24  // Space between the icons
+#define TEXT_SPACING     12  // Space between the icons and the text
+#define CROSS_THICKNESS  6
+#define ACTIVITY_HOLD_MS 150  // Show the activity border for at least this long after a read or write
+#define UI_REFRESH_MS    50
+
+typedef struct {
+    bool visible;
+    bool in_color;
+    bool crossed;
+    bool active;
+} icon_view_t;
+
+typedef struct {
+    icon_view_t icons[STORAGE_COUNT];
+    char const* message;
+} screen_state_t;
+
+static char const*    status_message = "";
+static screen_state_t drawn_state    = {0};
+static bool           screen_drawn   = false;
+
+// Decode an embedded PNG icon and create a greyed out copy of it
+static void load_icon(storage_t* storage) {
+    size_t png_len = storage->icon_png_end - storage->icon_png;
+    if (!pax_decode_png_buf(&storage->icon, storage->icon_png, png_len, PAX_BUF_32_8888ARGB, 0)) {
+        ESP_LOGE(TAG, "Failed to decode icon");
+        return;
     }
-    return (int32_t)bufsize;
+    int width  = pax_buf_get_width(&storage->icon);
+    int height = pax_buf_get_height(&storage->icon);
+    if (!pax_buf_init(&storage->icon_grey, NULL, width, height, PAX_BUF_32_8888ARGB)) {
+        ESP_LOGE(TAG, "Failed to allocate greyed out icon");
+        pax_buf_destroy(&storage->icon);
+        return;
+    }
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            pax_col_t color = pax_get_pixel(&storage->icon, x, y);
+            uint32_t  r     = (color >> 16) & 0xFF;
+            uint32_t  g     = (color >> 8) & 0xFF;
+            uint32_t  b     = color & 0xFF;
+            uint32_t  luma  = (r * 77 + g * 150 + b * 29) >> 8;
+            uint32_t  grey  = 96 + ((luma * 159) >> 8);  // Washed out: 96 - 255
+            pax_set_pixel(&storage->icon_grey, (color & 0xFF000000) | (grey << 16) | (grey << 8) | grey, x, y);
+        }
+    }
+    storage->icon_loaded = true;
 }
 
-int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
-    if (lun == 0) {
-        uint32_t sector_size = s_card->csd.sector_size;
-        uint32_t start       = lba + offset / sector_size;
-        uint32_t count       = bufsize / sector_size;
-        if (sdmmc_write_sectors(s_card, buffer, start, count) != ESP_OK) return -1;
-    } else {
-        size_t sector_size = wl_sector_size(s_wl_handle);
-        size_t addr        = (size_t)lba * sector_size + offset;
-        if (wl_erase_range(s_wl_handle, addr, bufsize) != ESP_OK) return -1;
-        if (wl_write(s_wl_handle, addr, buffer, bufsize) != ESP_OK) return -1;
+static icon_view_t get_icon_view(storage_t const* storage, TickType_t now) {
+    icon_view_t view = {0};
+    view.visible     = storage->supported;
+    view.crossed     = storage->state == STORAGE_UNAVAILABLE;
+    if (storage->state == STORAGE_AVAILABLE && storage->lun >= 0) {
+        // In color while the storage is in use (mounted) by the USB host
+        int  lun        = storage->lun;
+        bool in_use     = lun_lock_used[lun] ? lun_locked[lun] : !lun_ejected[lun];
+        view.in_color   = usb_host_connected && in_use;
+        // Red border while the USB host is reading or writing
+        TickType_t last = lun_last_activity[storage->lun];
+        view.active     = (last != 0) && ((now - last) < pdMS_TO_TICKS(ACTIVITY_HOLD_MS));
     }
-    return (int32_t)bufsize;
+    return view;
 }
 
-int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const scsi_cmd[16], void* buffer, uint16_t bufsize) {
-    tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
-    return -1;
+// pax_draw_thick_line() in pax-gfx 2.2.2 ignores the buffer orientation, so draw the line as two
+// triangles: pax_simple_tri() does apply the orientation.
+static void draw_thick_line(pax_col_t color, float x0, float y0, float x1, float y1, float thickness) {
+    float dx     = x1 - x0;
+    float dy     = y1 - y0;
+    float length = sqrtf(dx * dx + dy * dy);
+    if (length <= 0) {
+        return;
+    }
+    float tx = -dy / length * thickness * 0.5f;
+    float ty = dx / length * thickness * 0.5f;
+    pax_simple_tri(&fb, color, x0 + tx, y0 + ty, x1 + tx, y1 + ty, x1 - tx, y1 - ty);
+    pax_simple_tri(&fb, color, x0 + tx, y0 + ty, x1 - tx, y1 - ty, x0 - tx, y0 - ty);
+}
+
+static void draw_icon(storage_t const* storage, icon_view_t const* view, float x, float y) {
+    if (view->active) {
+        float offset = ICON_MARGIN + ICON_BORDER;
+        pax_simple_rect(&fb, RED, x - offset, y - offset, ICON_SIZE + 2 * offset, ICON_SIZE + 2 * offset);
+        pax_simple_rect(&fb, WHITE, x - ICON_MARGIN, y - ICON_MARGIN, ICON_SIZE + 2 * ICON_MARGIN,
+                        ICON_SIZE + 2 * ICON_MARGIN);
+    }
+    if (storage->icon_loaded) {
+        pax_draw_image(&fb, view->in_color ? &storage->icon : &storage->icon_grey, x, y);
+    }
+    if (view->crossed) {
+        draw_thick_line(RED, x, y + ICON_SIZE, x + ICON_SIZE, y, CROSS_THICKNESS);
+    }
+}
+
+static void render_screen(screen_state_t const* state) {
+    if (pax_buf_get_width(&fb) <= 0) {
+        ESP_LOGI(TAG, "%s", state->message);
+        return;
+    }
+
+    float width     = pax_buf_get_width(&fb);
+    float height    = pax_buf_get_height(&fb);
+    float font_size = (height >= 300) ? 27 : 18;
+
+    pax_background(&fb, WHITE);
+
+    int visible = 0;
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        visible += state->icons[i].visible ? 1 : 0;
+    }
+
+    // Center the icons and the text below them as a group
+    pax_2vec2f text_size  = pax_text_size_adv(pax_font_saira_regular, font_size, state->message, strlen(state->message),
+                                              PAX_ALIGN_CENTER, PAX_ALIGN_BEGIN, -1);
+    float      icons_h    = (visible > 0) ? (ICON_SLOT + TEXT_SPACING) : 0;
+    float      top        = (height - (icons_h + text_size.y0)) / 2;
+    float      icons_w    = visible * ICON_SLOT + (visible - 1) * ICON_SPACING;
+    float      slot_x     = (width - icons_w) / 2;
+    float      icon_inset = ICON_MARGIN + ICON_BORDER;
+
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        if (state->icons[i].visible) {
+            draw_icon(&storages[i], &state->icons[i], slot_x + icon_inset, top + icon_inset);
+            slot_x += ICON_SLOT + ICON_SPACING;
+        }
+    }
+
+    pax_center_text(&fb, BLACK, pax_font_saira_regular, font_size, width / 2, top + icons_h, state->message);
+    blit();
+}
+
+// Redraw the screen if anything changed since it was last drawn
+static void update_screen(void) {
+    screen_state_t state;
+    memset(&state, 0, sizeof(state));
+    TickType_t now = xTaskGetTickCount();
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        state.icons[i] = get_icon_view(&storages[i], now);
+    }
+    state.message = status_message;
+
+    if (screen_drawn && memcmp(state.icons, drawn_state.icons, sizeof(state.icons)) == 0 &&
+        strcmp(state.message, drawn_state.message) == 0) {
+        return;
+    }
+    render_screen(&state);
+    drawn_state  = state;
+    screen_drawn = true;
+}
+
+static void display_message(char const* message) {
+    status_message = message;
+    update_screen();
+}
+
+/* Storage ********************************************************************/
+
+// Initialize the storage devices for raw access by the USB host, without mounting their filesystems
+static void storage_init(void) {
+    if (storages[STORAGE_SDCARD].supported) {
+        display_message("Initializing SD card...");
+        esp_err_t res = bsp_storage_initialize_without_mounting(BSP_STORAGE_TYPE_SDCARD);
+        if (res == ESP_OK) {
+            res = bsp_storage_get_sdcard_handle(&s_card);
+        }
+        if (res != ESP_OK) {
+            ESP_LOGE(TAG, "SD card initialization failed: %s", esp_err_to_name(res));
+            s_card = NULL;
+        }
+        storages[STORAGE_SDCARD].state = (s_card != NULL) ? STORAGE_AVAILABLE : STORAGE_UNAVAILABLE;
+    }
+
+    if (storages[STORAGE_INTERNAL].supported) {
+        display_message("Initializing internal storage...");
+        esp_err_t res = bsp_storage_initialize_without_mounting(BSP_STORAGE_TYPE_INTERNAL);
+        if (res == ESP_OK) {
+            res = bsp_storage_get_internal_handle(&s_wl_handle);
+        }
+        if (res != ESP_OK) {
+            ESP_LOGE(TAG, "Internal flash initialization failed: %s", esp_err_to_name(res));
+            s_wl_handle = WL_INVALID_HANDLE;
+        }
+        storages[STORAGE_INTERNAL].state = (s_wl_handle != WL_INVALID_HANDLE) ? STORAGE_AVAILABLE : STORAGE_UNAVAILABLE;
+    }
+}
+
+/* TinyUSB MSC storage ********************************************************/
+
+static esp_err_t msc_storage_init(void) {
+    // Disable automatic remounting: the storage stays exposed to the USB host and is never
+    // mounted (or formatted) by this app when the host disconnects.
+    const tinyusb_msc_driver_config_t msc_driver_config = {
+        .user_flags.auto_mount_off = 1,
+    };
+    esp_err_t res = tinyusb_msc_install_driver(&msc_driver_config);
+    if (res != ESP_OK) {
+        ESP_LOGE(TAG, "TinyUSB MSC driver install failed: %s", esp_err_to_name(res));
+        return res;
+    }
+
+    // LUNs are assigned in creation order: SD card first, then internal flash
+    int lun = 0;
+    if (s_card != NULL) {
+        const tinyusb_msc_storage_config_t storage_config = {
+            .medium.card          = s_card,
+            .fat_fs.do_not_format = true,
+            .mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB,
+        };
+        tinyusb_msc_storage_handle_t handle = NULL;
+        res                                 = tinyusb_msc_new_storage_sdmmc(&storage_config, &handle);
+        if (res != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to expose SD card over USB: %s", esp_err_to_name(res));
+            s_card                         = NULL;
+            storages[STORAGE_SDCARD].state = STORAGE_UNAVAILABLE;
+        } else {
+            storages[STORAGE_SDCARD].lun = lun++;
+        }
+    }
+
+    if (s_wl_handle != WL_INVALID_HANDLE) {
+        const tinyusb_msc_storage_config_t storage_config = {
+            .medium.wl_handle     = s_wl_handle,
+            .fat_fs.do_not_format = true,
+            .mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB,
+        };
+        tinyusb_msc_storage_handle_t handle = NULL;
+        res                                 = tinyusb_msc_new_storage_spiflash(&storage_config, &handle);
+        if (res != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to expose internal flash over USB: %s", esp_err_to_name(res));
+            s_wl_handle                      = WL_INVALID_HANDLE;
+            storages[STORAGE_INTERNAL].state = STORAGE_UNAVAILABLE;
+        } else {
+            storages[STORAGE_INTERNAL].lun = lun++;
+        }
+    }
+
+    if (s_card == NULL && s_wl_handle == WL_INVALID_HANDLE) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 /******************************************************************************/
-
-static esp_err_t sdcard_power_cycle(sd_pwr_ctrl_handle_t pwr_ctrl_handle) {
-    gpio_config_t gpio_cfg = {
-        .pin_bit_mask = BIT64(GPIO_NUM_39) | BIT64(GPIO_NUM_40) | BIT64(GPIO_NUM_41) | BIT64(GPIO_NUM_42) |
-                        BIT64(GPIO_NUM_43) | BIT64(GPIO_NUM_44),
-        .mode         = GPIO_MODE_OUTPUT_OD,
-        .pull_up_en   = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&gpio_cfg);
-    gpio_set_level(GPIO_NUM_39, 0);
-    gpio_set_level(GPIO_NUM_40, 0);
-    gpio_set_level(GPIO_NUM_41, 0);
-    gpio_set_level(GPIO_NUM_42, 0);
-    gpio_set_level(GPIO_NUM_43, 0);
-    gpio_set_level(GPIO_NUM_44, 0);
-    sd_pwr_ctrl_set_io_voltage(pwr_ctrl_handle, 0);
-    vTaskDelay(pdMS_TO_TICKS(150));
-
-    gpio_cfg.mode = GPIO_MODE_INPUT;
-    gpio_config(&gpio_cfg);
-    sd_pwr_ctrl_set_io_voltage(pwr_ctrl_handle, 3300);
-    vTaskDelay(pdMS_TO_TICKS(150));
-    return ESP_OK;
-}
-
-static esp_err_t sdcard_init(void) {
-    sd_pwr_ctrl_ldo_config_t ldo_config      = {.ldo_chan_id = 4};
-    sd_pwr_ctrl_handle_t     pwr_ctrl_handle = NULL;
-    esp_err_t                ret             = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &pwr_ctrl_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to create SD LDO power control driver");
-        return ret;
-    }
-
-    ret = sdcard_power_cycle(pwr_ctrl_handle);
-    if (ret != ESP_OK) return ret;
-
-    sdmmc_host_t host    = SDMMC_HOST_DEFAULT();
-    host.slot            = SDMMC_HOST_SLOT_0;
-    host.max_freq_khz    = SDMMC_FREQ_HIGHSPEED;
-    host.pwr_ctrl_handle = pwr_ctrl_handle;
-
-    static DRAM_DMA_ALIGNED_ATTR uint8_t dma_buf[512 * 4];
-    host.dma_aligned_buffer = dma_buf;
-
-    sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot_config.clk                 = GPIO_NUM_43;
-    slot_config.cmd                 = GPIO_NUM_44;
-    slot_config.d0                  = GPIO_NUM_39;
-    slot_config.d1                  = GPIO_NUM_40;
-    slot_config.d2                  = GPIO_NUM_41;
-    slot_config.d3                  = GPIO_NUM_42;
-    slot_config.width               = 4;
-
-    s_card = malloc(sizeof(sdmmc_card_t));
-    if (!s_card) return ESP_ERR_NO_MEM;
-
-    ret = (*host.init)();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SDMMC host init failed: %s", esp_err_to_name(ret));
-        free(s_card);
-        s_card = NULL;
-        return ret;
-    }
-
-    ret = sdmmc_host_init_slot(host.slot, &slot_config);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SDMMC slot init failed: %s", esp_err_to_name(ret));
-        (*host.deinit)();
-        free(s_card);
-        s_card = NULL;
-        return ret;
-    }
-
-    ret = sdmmc_card_init(&host, s_card);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SD card init failed: %s", esp_err_to_name(ret));
-        (*host.deinit)();
-        free(s_card);
-        s_card = NULL;
-        return ret;
-    }
-
-    sdmmc_card_print_info(stdout, s_card);
-    return ESP_OK;
-}
-
-static esp_err_t flash_init(void) {
-    const esp_partition_t* partition =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "locfd");
-    if (partition == NULL) {
-        ESP_LOGE(TAG, "Could not find locfd partition");
-        return ESP_ERR_NOT_FOUND;
-    }
-    esp_err_t ret = wl_mount(partition, &s_wl_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "wl_mount failed: %s", esp_err_to_name(ret));
-    }
-    return ret;
-}
-
-#endif  // CONFIG_BSP_TARGET_TANMATSU || CONFIG_BSP_TARGET_KONSOOL
 
 void app_main(void) {
     gpio_install_isr_service(0);
@@ -331,6 +514,12 @@ void app_main(void) {
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize BSP: %d", res);
         return;
+    }
+
+    // This app does not use WiFi or Bluetooth: keep the radio powered off
+    res = bsp_power_set_radio_state(BSP_POWER_RADIO_STATE_OFF);
+    if (res != ESP_OK && res != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Failed to turn off radio: %s", esp_err_to_name(res));
     }
 
     res = bsp_display_get_parameters(&display_h_res, &display_v_res, &display_color_format, &display_data_endian);
@@ -427,64 +616,70 @@ void app_main(void) {
 
     ESP_ERROR_CHECK(bsp_input_get_queue(&input_event_queue));
 
-    // Switch to USB device mode (routes FS PHY to the OTG controller)
-    usb_mode_set(USB_DEVICE);
+    bsp_device_get_manufacturer(usb_manufacturer, sizeof(usb_manufacturer));
+    bsp_device_get_name(usb_product, sizeof(usb_product));
 
-#if defined(CONFIG_BSP_TARGET_TANMATSU) || defined(CONFIG_BSP_TARGET_KONSOOL)
+    bool usb_installed = false;
 
-    display_message("Initializing SD card...");
-    res = sdcard_init();
-    if (res != ESP_OK) {
-        ESP_LOGE(TAG, "SD card initialization failed: %s", esp_err_to_name(res));
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        storages[i].supported = bsp_storage_get_supported(storages[i].type);
+        if (storages[i].supported) {
+            load_icon(&storages[i]);
+        }
     }
 
-    display_message("Initializing internal flash...");
-    res = flash_init();
-    if (res != ESP_OK) {
-        ESP_LOGE(TAG, "Internal flash initialization failed: %s", esp_err_to_name(res));
-    }
+    storage_init();
 
     if (s_card == NULL && s_wl_handle == WL_INVALID_HANDLE) {
-        display_message("No storage available!\nPress F1 to exit.");
+        display_message("No storage available\nPress F1 to exit");
         goto wait_for_exit;
     }
 
-    display_message("Starting USB MSC...");
+    display_message("Starting USB...");
 
-    const tinyusb_config_t tusb_cfg = {
-        .device_descriptor        = &descriptor_config,
-        .string_descriptor        = string_desc_arr,
-        .string_descriptor_count  = sizeof(string_desc_arr) / sizeof(string_desc_arr[0]),
-        .external_phy             = false,
-        .configuration_descriptor = msc_fs_configuration_desc,
-    };
-    res = tinyusb_driver_install(&tusb_cfg);
+    res = msc_storage_init();
+    if (res != ESP_OK) {
+        display_message("Failed to set up USB storage\nPress F1 to exit");
+        goto wait_for_exit;
+    }
+
+    // Route the USB port to the full-speed USB OTG controller (away from the USB serial/JTAG debug controller)
+    res = bsp_usb_device_mode_set(BSP_USB_MODE_DEVICE);
+    if (res != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to switch USB to device mode: %s", esp_err_to_name(res));
+        display_message("USB device mode not supported\nPress F1 to exit");
+        goto wait_for_exit;
+    }
+
+    tinyusb_config_t tusb_cfg             = TINYUSB_CONFIG_FULL_SPEED(usb_event_callback, NULL);
+    tusb_cfg.descriptor.device            = &descriptor_config;
+    tusb_cfg.descriptor.string            = string_desc_arr;
+    tusb_cfg.descriptor.string_count      = sizeof(string_desc_arr) / sizeof(string_desc_arr[0]);
+    tusb_cfg.descriptor.full_speed_config = msc_fs_configuration_desc;
+    res                                   = tinyusb_driver_install(&tusb_cfg);
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "TinyUSB driver install failed: %s", esp_err_to_name(res));
-        display_message("USB driver install failed!\nPress F1 to exit.");
+        display_message("Failed to start USB\nPress F1 to exit");
         goto wait_for_exit;
     }
-
-    if (s_card != NULL && s_wl_handle != WL_INVALID_HANDLE) {
-        display_message("SD card + flash ready over USB.\nPress F1 to exit.");
-    } else if (s_card != NULL) {
-        display_message("SD card ready over USB.\n(Flash unavailable)\nPress F1 to exit.");
-    } else {
-        display_message("Flash ready over USB.\n(SD card unavailable)\nPress F1 to exit.");
-    }
-
-#else
-    display_message("Not supported on this device.\nPress F1 to exit.");
-#endif
+    usb_installed = true;
 
 wait_for_exit:
     while (1) {
+        if (usb_installed) {
+            display_message(usb_host_connected ? "Connected to a computer\nPress F1 to exit"
+                                               : "Connect to a computer using USB\nPress F1 to exit");
+        }
+
         bsp_input_event_t event;
-        if (xQueueReceive(input_event_queue, &event, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(UI_REFRESH_MS)) == pdTRUE) {
             if (event.type == INPUT_EVENT_TYPE_NAVIGATION && event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1) {
-#if defined(CONFIG_BSP_TARGET_TANMATSU) || defined(CONFIG_BSP_TARGET_KONSOOL)
-                tinyusb_driver_uninstall();
-#endif
+                if (usb_installed) {
+                    tinyusb_driver_uninstall();
+                }
+                bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);
+                bsp_storage_unmount(BSP_STORAGE_TYPE_SDCARD);
+                bsp_storage_unmount(BSP_STORAGE_TYPE_INTERNAL);
                 bsp_device_restart_to_launcher();
             }
         }

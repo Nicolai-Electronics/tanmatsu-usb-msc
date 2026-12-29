@@ -25,20 +25,15 @@ Flash and monitor:
 make flashmonitor DEVICE=tanmatsu PORT=/dev/ttyACM0
 ```
 
-> **Note:** Once the firmware is running, the USB port enumerates as a keyboard and the JTAG console is no longer available over USB. Use a UART adapter for serial logs if needed.
+> **Note:** Once the firmware is running, the USB port enumerates as a disk drive and the JTAG console is no longer available over USB. Use a UART adapter for serial logs if needed.
 
-## Key mapping
+## Leaving
 
-PS/2 scan code set 1 make/break codes are translated to USB HID keycodes. All standard keys are supported including:
+Eject the drives on the computer. The app then closes them and returns to the launcher by itself, unless the computer still uses the other drive. An unmount alone does not end the app, because the computer may mount the drive again.
 
-- Full alphanumeric and symbol keys
-- Modifier keys: Ctrl, Shift, Alt, GUI/Meta (left and right variants)
-- Function keys F1–F12
-- Navigation: arrows, Home, End, Page Up/Down, Insert, Delete
-- Numpad (with Num Lock)
-- Extended keys via the 0xE0 prefix
+You can also press Esc or F1, or the power button on Tanmatsu. If the computer still uses a drive the app asks for a second press, and it does not leave while the computer is writing.
 
-The `Fn` key (BSP-specific, scancode 0x55) has no USB HID equivalent and is silently ignored.
+`make test` runs a test of this logic on a PC.
 
 ## License
 

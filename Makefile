@@ -169,6 +169,14 @@ build: check-sdk icons checkbuildenv
 reconfigure: check-sdk checkbuildenv
 	source "$(IDF_SOURCE)" >/dev/null && idf.py $(IDF_PARAMS) reconfigure
 
+# Tests that run on the PC
+
+.PHONY: test
+test:
+	mkdir -p build
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Imain test/host_state_test.c main/host_state.c -o build/host_state_test
+	build/host_state_test
+
 # Hardware
 
 .PHONY: flash

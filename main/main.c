@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include "freertos/task.h"
 #include "hal/gpio_types.h"
 #include "hal/lcd_types.h"
+#include "host_state.h"
 #include "nvs_flash.h"
 #include "pax_codecs.h"
 #include "pax_fonts.h"
@@ -160,38 +162,28 @@ static storage_t storages[STORAGE_COUNT] = {
         },
 };
 
-// USB host state, updated from the TinyUSB task
-//
-// A USB mass storage device can't see filesystem mounts, so whether the host uses a LUN is derived from
-// the SCSI commands it sends:
-// - Hosts like Linux and macOS lock removable media while it is open (mounted) by sending PREVENT ALLOW
-//   MEDIUM REMOVAL with "prevent" set, and unlock it again (unmount) with "prevent" cleared. Once a host
-//   has locked a LUN, the lock state is used.
-// - For other hosts the LUN counts as in use unless the host ejected it with START STOP UNIT. Any read or
-//   write after an eject (the media is still reported as present) means the host uses it again.
-#define MAX_LUNS 2
-static volatile bool       usb_host_connected          = false;  // Configured by the host and not suspended
-static volatile bool       lun_ejected[MAX_LUNS]       = {false};
-static volatile bool       lun_locked[MAX_LUNS]        = {false};  // Media removal prevented by the host
-static volatile bool       lun_lock_used[MAX_LUNS]     = {false};  // The host has locked the media at least once
-static volatile TickType_t lun_last_activity[MAX_LUNS] = {0};
+// USB host state, updated from the TinyUSB task and evaluated by the main task
+static host_state_t host = {0};
+
+static volatile uint32_t lun_last_activity[HOST_MAX_DRIVES] = {0};
+
+static uint32_t now_ms(void) {
+    return pdTICKS_TO_MS(xTaskGetTickCount());
+}
 
 static void usb_event_callback(tinyusb_event_t* event, void* arg) {
     switch (event->id) {
         case TINYUSB_EVENT_ATTACHED:
-            for (int lun = 0; lun < MAX_LUNS; lun++) {
-                lun_ejected[lun]   = false;
-                lun_locked[lun]    = false;
-                lun_lock_used[lun] = false;
-            }
-            usb_host_connected = true;
+            host_attached(&host, now_ms());
+            break;
+        case TINYUSB_EVENT_DETACHED:  // SET CONFIGURATION 0, not an unplugged cable
+            host_released(&host, now_ms());
             break;
         case TINYUSB_EVENT_RESUMED:
-            usb_host_connected = true;
+            host_suspended(&host, false, now_ms());
             break;
-        case TINYUSB_EVENT_DETACHED:
         case TINYUSB_EVENT_SUSPENDED:  // Also reported when the cable is unplugged, VBUS isn't monitored
-            usb_host_connected = false;
+            host_suspended(&host, true, now_ms());
             break;
         default:
             break;
@@ -200,39 +192,73 @@ static void usb_event_callback(tinyusb_event_t* event, void* arg) {
 
 // The TinyUSB MSC class driver provides weak versions of these callbacks, esp_tinyusb doesn't implement them
 
-static void lun_accessed(uint8_t lun) {
-    if (lun < MAX_LUNS) {
-        lun_last_activity[lun] = xTaskGetTickCount();
-        lun_ejected[lun]       = false;
-    }
-}
-
-void tud_msc_read10_complete_cb(uint8_t lun) {
-    lun_accessed(lun);
-}
-
+// Called for every completed WRITE(10) command, also if it failed
 void tud_msc_write10_complete_cb(uint8_t lun) {
-    lun_accessed(lun);
+    host_write_done(&host, now_ms());
 }
 
 // Called for every completed SCSI command other than READ(10) and WRITE(10)
 void tud_msc_scsi_complete_cb(uint8_t lun, uint8_t const scsi_cmd[16]) {
-    if (lun >= MAX_LUNS) {
-        return;
-    }
     if (scsi_cmd[0] == SCSI_CMD_START_STOP_UNIT) {
         scsi_start_stop_unit_t const* cmd = (scsi_start_stop_unit_t const*)scsi_cmd;
-        if (cmd->load_eject) {
-            lun_ejected[lun] = !cmd->start;  // Ejected (or loaded again) by the host
-        }
+        host_start_stop(&host, lun, cmd->start, cmd->load_eject, now_ms());
     } else if (scsi_cmd[0] == SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL) {
         scsi_prevent_allow_medium_removal_t const* cmd = (scsi_prevent_allow_medium_removal_t const*)scsi_cmd;
-        lun_locked[lun]                                = cmd->prohibit_removal & 1;
-        if (lun_locked[lun]) {
-            lun_lock_used[lun] = true;
-            lun_ejected[lun]   = false;
-        }
+        host_prevent_removal(&host, lun, cmd->prohibit_removal & 1, now_ms());
     }
+}
+
+// esp_tinyusb implements these callbacks. They are wrapped by the linker (see CMakeLists.txt) to report an
+// ejected medium as not present, which esp_tinyusb can't, to count the transferred data, and to notice errors:
+// esp_tinyusb reports a write that failed in the background with the next command, whichever that is.
+
+bool    __real_tud_msc_test_unit_ready_cb(uint8_t lun);
+int32_t __real_tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize);
+int32_t __real_tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize);
+
+static bool medium_present(uint8_t lun) {
+    if (!host_medium_present(&host, lun)) {
+        tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3A, 0x00);  // Medium not present
+        return false;
+    }
+    return true;
+}
+
+bool __wrap_tud_msc_test_unit_ready_cb(uint8_t lun) {
+    if (!medium_present(lun)) {
+        return false;
+    }
+    bool ready = __real_tud_msc_test_unit_ready_cb(lun);
+    if (!ready) {
+        host_failed(&host, lun);
+    }
+    return ready;
+}
+
+int32_t __wrap_tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
+    if (!medium_present(lun)) {
+        return TUD_MSC_RET_ERROR;
+    }
+    lun_last_activity[lun] = now_ms();
+    host_read(&host, lun, lba == 0 && offset == 0, bufsize, now_ms());
+    int32_t res = __real_tud_msc_read10_cb(lun, lba, offset, buffer, bufsize);
+    if (res == TUD_MSC_RET_ERROR) {
+        host_failed(&host, lun);
+    }
+    return res;
+}
+
+int32_t __wrap_tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
+    if (!medium_present(lun)) {
+        return TUD_MSC_RET_ERROR;
+    }
+    lun_last_activity[lun] = now_ms();
+    host_write(&host, lun, bufsize, now_ms());
+    int32_t res = __real_tud_msc_write10_cb(lun, lba, offset, buffer, bufsize);
+    if (res == TUD_MSC_RET_ERROR) {
+        host_failed(&host, lun);
+    }
+    return res;
 }
 
 /* Status screen **************************************************************/
@@ -291,18 +317,16 @@ static void load_icon(storage_t* storage) {
     storage->icon_loaded = true;
 }
 
-static icon_view_t get_icon_view(storage_t const* storage, TickType_t now) {
+static icon_view_t get_icon_view(storage_t const* storage, uint32_t now) {
     icon_view_t view = {0};
     view.visible     = storage->supported;
     view.crossed     = storage->state == STORAGE_UNAVAILABLE;
     if (storage->state == STORAGE_AVAILABLE && storage->lun >= 0) {
         // In color while the storage is in use (mounted) by the USB host
-        int  lun        = storage->lun;
-        bool in_use     = lun_lock_used[lun] ? lun_locked[lun] : !lun_ejected[lun];
-        view.in_color   = usb_host_connected && in_use;
+        view.in_color = host.connected && host_drive_in_use(&host, storage->lun);
         // Red border while the USB host is reading or writing
-        TickType_t last = lun_last_activity[storage->lun];
-        view.active     = (last != 0) && ((now - last) < pdMS_TO_TICKS(ACTIVITY_HOLD_MS));
+        uint32_t last = lun_last_activity[storage->lun];
+        view.active   = (last != 0) && ((int32_t)(now - last) < ACTIVITY_HOLD_MS);
     }
     return view;
 }
@@ -378,7 +402,7 @@ static void render_screen(screen_state_t const* state) {
 static void update_screen(void) {
     screen_state_t state;
     memset(&state, 0, sizeof(state));
-    TickType_t now = xTaskGetTickCount();
+    uint32_t now = now_ms();
     for (int i = 0; i < STORAGE_COUNT; i++) {
         state.icons[i] = get_icon_view(&storages[i], now);
     }
@@ -457,6 +481,7 @@ static esp_err_t msc_storage_init(void) {
             s_card                         = NULL;
             storages[STORAGE_SDCARD].state = STORAGE_UNAVAILABLE;
         } else {
+            host.drives[lun].shared      = true;
             storages[STORAGE_SDCARD].lun = lun++;
         }
     }
@@ -473,6 +498,7 @@ static esp_err_t msc_storage_init(void) {
             s_wl_handle                      = WL_INVALID_HANDLE;
             storages[STORAGE_INTERNAL].state = STORAGE_UNAVAILABLE;
         } else {
+            host.drives[lun].shared        = true;
             storages[STORAGE_INTERNAL].lun = lun++;
         }
     }
@@ -485,31 +511,86 @@ static esp_err_t msc_storage_init(void) {
 
 /* Leaving ********************************************************************/
 
+static bool is_leave_key(bsp_input_event_t const* event) {
+    if (event->type == INPUT_EVENT_TYPE_NAVIGATION && event->args_navigation.state) {
+        return event->args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC ||
+               event->args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1;
+    }
+    return event->type == INPUT_EVENT_TYPE_ACTION && event->args_action.state &&
+           event->args_action.type == BSP_INPUT_ACTION_TYPE_POWER_BUTTON;
+}
+
 // Finish all writes, give the USB port back to the debug console and restart to the launcher
 static void leave(bool usb_installed) {
+    display_message("Finishing...\nDo not unplug yet");
+
+    bool ok = true;
     if (usb_installed) {
-        // Drop off the bus, then wait until the storage worker task has written what the host sent before.
-        // Uninstalling the driver deletes the TinyUSB task: if that task were in the middle of a flash write
-        // the wear levelling lock would stay taken, and bsp_storage_unmount() would wait forever.
+        // Refuse new transfers and drop off the bus, then wait until the storage worker task has written what the
+        // host sent before. Uninstalling the driver deletes the TinyUSB task: if that task were in the middle of
+        // a flash write the wear levelling lock would stay taken, and bsp_storage_unmount() would wait forever.
+        host.closed = true;
         tud_disconnect();
         vTaskDelay(pdMS_TO_TICKS(100));
         for (int i = 0; i < STORAGE_COUNT; i++) {
             if (storages[i].handle != NULL) {
+                // This waits for the writes, and fails if one of them failed
+                uint8_t const synchronize_cache[16] = {0x35};
+                if (tud_msc_scsi_cb(storages[i].lun, synchronize_cache, NULL, 0) < 0) {
+                    host_failed(&host, storages[i].lun);
+                }
                 esp_err_t res = tinyusb_msc_delete_storage(storages[i].handle);
                 if (res != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to close storage %d: %s", i, esp_err_to_name(res));
+                    ok = false;
                 }
             }
         }
         tinyusb_driver_uninstall();
     }
+    bool failed = host_any_failed(&host);
+
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        if (storages[i].supported && bsp_storage_unmount(storages[i].type) != ESP_OK) {
+            ok = false;
+        }
+    }
     bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);
-    bsp_storage_unmount(BSP_STORAGE_TYPE_SDCARD);
-    bsp_storage_unmount(BSP_STORAGE_TYPE_INTERNAL);
+
+    if (failed) {
+        display_message("A read or write has failed\nCheck the files on the computer");
+    } else if (!ok) {
+        display_message("A drive did not close properly\nCheck it on the computer");
+    } else {
+        display_message("Done, safe to unplug\nBack to the launcher...");
+    }
+    vTaskDelay(pdMS_TO_TICKS(failed || !ok ? 5000 : 1500));  // Time to read, and for a console to connect
+    ESP_LOGI(TAG, "Leaving: read %" PRIu32 " KiB, written %" PRIu32 " KiB, %s", host.sectors_read / 2,
+             host.sectors_written / 2, failed ? "transfer failed" : (ok ? "storage closed" : "storage not closed"));
+    vTaskDelay(pdMS_TO_TICKS(100));
     bsp_device_restart_to_launcher();
 }
 
 /******************************************************************************/
+
+// Text for the user, depending on what the host does with the drives
+static char const* advice_message(void) {
+    switch (host_advice(&host, now_ms())) {
+        case HOST_ADVICE_SAFE:
+            return "Safe to leave\nPress Esc to exit";
+        case HOST_ADVICE_IN_USE:
+            return "In use by the computer, eject it there first\nPress Esc to exit";
+        case HOST_ADVICE_LOST:
+            return "Disconnected without an eject\nPress Esc to exit";
+        case HOST_ADVICE_CONFIRM:
+            return "Still in use by the computer!\nPress Esc again to exit anyway";
+        case HOST_ADVICE_WAIT_WRITING:
+            return "The computer is writing\nWait until it is done";
+        case HOST_ADVICE_CONNECT:
+        default:
+            return "Connect to a computer using USB\nPress Esc to exit";
+    }
+}
 
 void app_main(void) {
     gpio_install_isr_service(0);
@@ -656,7 +737,7 @@ void app_main(void) {
     storage_init();
 
     if (s_card == NULL && s_wl_handle == WL_INVALID_HANDLE) {
-        display_message("No storage available\nPress F1 to exit");
+        display_message("No storage available\nPress Esc to exit");
         goto wait_for_exit;
     }
 
@@ -664,7 +745,7 @@ void app_main(void) {
 
     res = msc_storage_init();
     if (res != ESP_OK) {
-        display_message("Failed to set up USB storage\nPress F1 to exit");
+        display_message("Failed to set up USB storage\nPress Esc to exit");
         goto wait_for_exit;
     }
 
@@ -672,7 +753,7 @@ void app_main(void) {
     res = bsp_usb_device_mode_set(BSP_USB_MODE_DEVICE);
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "Failed to switch USB to device mode: %s", esp_err_to_name(res));
-        display_message("USB device mode not supported\nPress F1 to exit");
+        display_message("USB device mode not supported\nPress Esc to exit");
         goto wait_for_exit;
     }
 
@@ -684,7 +765,7 @@ void app_main(void) {
     res                                   = tinyusb_driver_install(&tusb_cfg);
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "TinyUSB driver install failed: %s", esp_err_to_name(res));
-        display_message("Failed to start USB\nPress F1 to exit");
+        display_message("Failed to start USB\nPress Esc to exit");
         goto wait_for_exit;
     }
     usb_installed = true;
@@ -692,15 +773,16 @@ void app_main(void) {
 wait_for_exit:
     while (1) {
         if (usb_installed) {
-            display_message(usb_host_connected ? "Connected to a computer\nPress F1 to exit"
-                                               : "Connect to a computer using USB\nPress F1 to exit");
+            display_message(advice_message());
         }
 
         bsp_input_event_t event;
+        bool              leave_pressed = false;
         if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(UI_REFRESH_MS)) == pdTRUE) {
-            if (event.type == INPUT_EVENT_TYPE_NAVIGATION && event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1) {
-                leave(usb_installed);
-            }
+            leave_pressed = is_leave_key(&event);
+        }
+        if (host_should_leave(&host, leave_pressed, now_ms())) {
+            leave(usb_installed);
         }
     }
 }

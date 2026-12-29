@@ -2,6 +2,7 @@ idf_component_register(
 	SRCS
 		"main.c"
 		"host_state.c"
+		"screen.c"
 	PRIV_REQUIRES
 		esp_lcd
 		fatfs

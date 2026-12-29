@@ -1,5 +1,4 @@
 #include <inttypes.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +14,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_types.h"
 #include "esp_log.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/gpio_types.h"
@@ -22,26 +22,15 @@
 #include "host_state.h"
 #include "nvs_flash.h"
 #include "pax_codecs.h"
-#include "pax_fonts.h"
 #include "pax_gfx.h"
-#include "pax_text.h"
 #include "pax_types.h"
 #include "portmacro.h"
+#include "screen.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
 
 static char const TAG[] = "main";
-
-#if defined(CONFIG_BSP_TARGET_KAMI)
-#define BLACK 0
-#define WHITE 1
-#define RED   2
-#else
-#define BLACK 0xFF000000
-#define WHITE 0xFFFFFFFF
-#define RED   0xFFFF0000
-#endif
 
 static size_t                     display_h_res        = 0;
 static size_t                     display_v_res        = 0;
@@ -124,6 +113,7 @@ typedef enum {
 
 typedef struct {
     bsp_storage_type_t           type;
+    char const*                  name;
     uint8_t const*               icon_png;
     uint8_t const*               icon_png_end;
     bool                         supported;  // Supported by the board, the icon is only shown if supported
@@ -133,6 +123,9 @@ typedef struct {
     pax_buf_t                    icon;       // Icon in color
     pax_buf_t                    icon_grey;  // Greyed out icon
     bool                         icon_loaded;
+    uint64_t                     size;  // In bytes, 0 if unknown
+    uint64_t                     free;  // In bytes
+    bool                         free_known;
 } storage_t;
 
 extern uint8_t const sd64_png_start[] asm("_binary_sd64_png_start");
@@ -150,6 +143,7 @@ static storage_t storages[STORAGE_COUNT] = {
     [STORAGE_SDCARD] =
         {
             .type         = BSP_STORAGE_TYPE_SDCARD,
+            .name         = "SD card",
             .icon_png     = sd64_png_start,
             .icon_png_end = sd64_png_end,
             .lun          = -1,
@@ -157,6 +151,7 @@ static storage_t storages[STORAGE_COUNT] = {
     [STORAGE_INTERNAL] =
         {
             .type         = BSP_STORAGE_TYPE_INTERNAL,
+            .name         = "Internal storage",
             .icon_png     = chip64_png_start,
             .icon_png_end = chip64_png_end,
             .lun          = -1,
@@ -165,8 +160,6 @@ static storage_t storages[STORAGE_COUNT] = {
 
 // USB host state, updated from the TinyUSB task and evaluated by the main task
 static host_state_t host = {0};
-
-static volatile uint32_t lun_last_activity[HOST_MAX_DRIVES] = {0};
 
 static uint32_t now_ms(void) {
     return pdTICKS_TO_MS(xTaskGetTickCount());
@@ -240,7 +233,6 @@ int32_t __wrap_tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, voi
     if (!medium_present(lun)) {
         return TUD_MSC_RET_ERROR;
     }
-    lun_last_activity[lun] = now_ms();
     host_read(&host, lun, lba == 0 && offset == 0, bufsize, now_ms());
     int32_t res = __real_tud_msc_read10_cb(lun, lba, offset, buffer, bufsize);
     if (res == TUD_MSC_RET_ERROR) {
@@ -253,7 +245,6 @@ int32_t __wrap_tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, ui
     if (!medium_present(lun)) {
         return TUD_MSC_RET_ERROR;
     }
-    lun_last_activity[lun] = now_ms();
     host_write(&host, lun, bufsize, now_ms());
     int32_t res = __real_tud_msc_write10_cb(lun, lba, offset, buffer, bufsize);
     if (res == TUD_MSC_RET_ERROR) {
@@ -264,31 +255,12 @@ int32_t __wrap_tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, ui
 
 /* Status screen **************************************************************/
 
-#define ICON_SIZE        64
-#define ICON_MARGIN      4  // Space between the icon and the activity border
-#define ICON_BORDER      4  // Width of the activity border
-#define ICON_SLOT        (ICON_SIZE + 2 * (ICON_MARGIN + ICON_BORDER))
-#define ICON_SPACING     24  // Space between the icons
-#define TEXT_SPACING     12  // Space between the icons and the text
-#define CROSS_THICKNESS  6
-#define ACTIVITY_HOLD_MS 150  // Show the activity border for at least this long after a read or write
-#define UI_REFRESH_MS    50
+#define UI_REFRESH_MS  50
+#define UI_KEYS        "Esc: back to the launcher"
+#define RATE_WINDOW_MS 1000  // Transfer rates are measured over this time
 
-typedef struct {
-    bool visible;
-    bool in_color;
-    bool crossed;
-    bool active;
-} icon_view_t;
-
-typedef struct {
-    icon_view_t icons[STORAGE_COUNT];
-    char const* message;
-} screen_state_t;
-
-static char const*    status_message = "";
-static screen_state_t drawn_state    = {0};
-static bool           screen_drawn   = false;
+static screen_t drawn_screen = {0};
+static bool     screen_drawn = false;
 
 // Decode an embedded PNG icon and create a greyed out copy of it
 static void load_icon(storage_t* storage) {
@@ -318,117 +290,182 @@ static void load_icon(storage_t* storage) {
     storage->icon_loaded = true;
 }
 
-static icon_view_t get_icon_view(storage_t const* storage, uint32_t now) {
-    icon_view_t view = {0};
-    view.visible     = storage->supported;
-    view.crossed     = storage->state == STORAGE_UNAVAILABLE;
-    if (storage->state == STORAGE_AVAILABLE && storage->lun >= 0) {
-        // In color while the storage is in use (mounted) by the USB host
-        view.in_color = host.connected && host_drive_in_use(&host, storage->lun);
-        // Red border while the USB host is reading or writing
-        uint32_t last = lun_last_activity[storage->lun];
-        view.active   = (last != 0) && ((int32_t)(now - last) < ACTIVITY_HOLD_MS);
+static void format_size(char* out, size_t out_size, uint64_t bytes) {
+    uint32_t mb = bytes / 1000000;
+    if (mb >= 1000) {
+        snprintf(out, out_size, "%" PRIu32 ".%" PRIu32 " GB", mb / 1000, mb / 100 % 10);
+    } else {
+        snprintf(out, out_size, "%" PRIu32 ".%" PRIu32 " MB", mb, (uint32_t)(bytes / 100000 % 10));
     }
-    return view;
 }
 
-// pax_draw_thick_line() in pax-gfx 2.2.2 ignores the buffer orientation, so draw the line as two
-// triangles: pax_simple_tri() does apply the orientation.
-static void draw_thick_line(pax_col_t color, float x0, float y0, float x1, float y1, float thickness) {
-    float dx     = x1 - x0;
-    float dy     = y1 - y0;
-    float length = sqrtf(dx * dx + dy * dy);
-    if (length <= 0) {
-        return;
-    }
-    float tx = -dy / length * thickness * 0.5f;
-    float ty = dx / length * thickness * 0.5f;
-    pax_simple_tri(&fb, color, x0 + tx, y0 + ty, x1 + tx, y1 + ty, x1 - tx, y1 - ty);
-    pax_simple_tri(&fb, color, x0 + tx, y0 + ty, x1 - tx, y1 - ty, x0 - tx, y0 - ty);
-}
+static void describe_drive(storage_t const* storage, screen_drive_t* out) {
+    static char const* const statuses[] = {
+        [HOST_DRIVE_NOT_IN_USE]  = "Not in use",
+        [HOST_DRIVE_IN_USE]      = "In use",
+        [HOST_DRIVE_NOT_EJECTED] = "Not ejected",
+        [HOST_DRIVE_EJECTED]     = "Ejected",
+    };
 
-static void draw_icon(storage_t const* storage, icon_view_t const* view, float x, float y) {
-    if (view->active) {
-        float offset = ICON_MARGIN + ICON_BORDER;
-        pax_simple_rect(&fb, RED, x - offset, y - offset, ICON_SIZE + 2 * offset, ICON_SIZE + 2 * offset);
-        pax_simple_rect(&fb, WHITE, x - ICON_MARGIN, y - ICON_MARGIN, ICON_SIZE + 2 * ICON_MARGIN,
-                        ICON_SIZE + 2 * ICON_MARGIN);
-    }
+    bool                shared = storage->state == STORAGE_AVAILABLE && storage->lun >= 0;
+    host_drive_status_t status = shared ? host_drive_status(&host, storage->lun) : HOST_DRIVE_NOT_IN_USE;
+
+    out->visible = storage->supported;
+    out->crossed = storage->state == STORAGE_UNAVAILABLE;
+    out->name    = storage->name;
     if (storage->icon_loaded) {
-        pax_draw_image(&fb, view->in_color ? &storage->icon : &storage->icon_grey, x, y);
+        out->icon = (status == HOST_DRIVE_IN_USE) ? &storage->icon : &storage->icon_grey;
     }
-    if (view->crossed) {
-        draw_thick_line(RED, x, y + ICON_SIZE, x + ICON_SIZE, y, CROSS_THICKNESS);
+    if (shared) {
+        out->status = statuses[status];
+    } else {
+        out->status = out->crossed ? "Not available" : "";
     }
-}
-
-static void render_screen(screen_state_t const* state) {
-    if (pax_buf_get_width(&fb) <= 0) {
-        ESP_LOGI(TAG, "%s", state->message);
-        return;
-    }
-
-    float width     = pax_buf_get_width(&fb);
-    float height    = pax_buf_get_height(&fb);
-    float font_size = (height >= 300) ? 27 : 18;
-
-    pax_background(&fb, WHITE);
-
-    int visible = 0;
-    for (int i = 0; i < STORAGE_COUNT; i++) {
-        visible += state->icons[i].visible ? 1 : 0;
-    }
-
-    // Center the icons and the text below them as a group
-    pax_2vec2f text_size  = pax_text_size_adv(pax_font_saira_regular, font_size, state->message, strlen(state->message),
-                                              PAX_ALIGN_CENTER, PAX_ALIGN_BEGIN, -1);
-    float      icons_h    = (visible > 0) ? (ICON_SLOT + TEXT_SPACING) : 0;
-    float      top        = (height - (icons_h + text_size.y0)) / 2;
-    float      icons_w    = visible * ICON_SLOT + (visible - 1) * ICON_SPACING;
-    float      slot_x     = (width - icons_w) / 2;
-    float      icon_inset = ICON_MARGIN + ICON_BORDER;
-
-    for (int i = 0; i < STORAGE_COUNT; i++) {
-        if (state->icons[i].visible) {
-            draw_icon(&storages[i], &state->icons[i], slot_x + icon_inset, top + icon_inset);
-            slot_x += ICON_SLOT + ICON_SPACING;
+    if (storage->size > 0) {
+        char size[16];
+        format_size(size, sizeof(size), storage->size);
+        if (storage->free_known) {
+            char free[16];
+            format_size(free, sizeof(free), storage->free);
+            snprintf(out->size, sizeof(out->size), "%s, %s free at start", size, free);
+        } else {
+            snprintf(out->size, sizeof(out->size), "%s", size);
         }
     }
-
-    pax_center_text(&fb, BLACK, pax_font_saira_regular, font_size, width / 2, top + icons_h, state->message);
-    blit();
 }
 
-// Redraw the screen if anything changed since it was last drawn
-static void update_screen(void) {
-    screen_state_t state;
-    memset(&state, 0, sizeof(state));
-    uint32_t now = now_ms();
-    for (int i = 0; i < STORAGE_COUNT; i++) {
-        state.icons[i] = get_icon_view(&storages[i], now);
-    }
-    state.message = status_message;
+// Describe the connection and the transfers. The rates change at most once every RATE_WINDOW_MS, so that drawing
+// takes little time from the transfers.
+static void describe_transfers(screen_t* out) {
+    static uint32_t since = 0, last_read = 0, last_written = 0, read_rate = 0, write_rate = 0;
 
-    if (screen_drawn && memcmp(state.icons, drawn_state.icons, sizeof(state.icons)) == 0 &&
-        strcmp(state.message, drawn_state.message) == 0) {
+    uint32_t now      = now_ms();
+    uint32_t duration = now - since;
+    if (duration >= RATE_WINDOW_MS) {
+        uint32_t sectors_read = host.sectors_read, sectors_written = host.sectors_written;
+        read_rate    = (uint64_t)(sectors_read - last_read) * 512 / duration;  // Bytes per ms: kB/s
+        write_rate   = (uint64_t)(sectors_written - last_written) * 512 / duration;
+        last_read    = sectors_read;
+        last_written = sectors_written;
+        since        = now;
+    }
+
+    char read[16], written[16];
+    format_size(read, sizeof(read), (uint64_t)last_read * 512);
+    format_size(written, sizeof(written), (uint64_t)last_written * 512);
+    snprintf(out->total, sizeof(out->total), "Total: %s read, %s written", read, written);
+
+    if (!host.connected) {
+        snprintf(out->connection, sizeof(out->connection), "%s",
+                 host.attached ? "Not connected, or the computer sleeps" : "Not connected");
+    } else if (read_rate == 0 && write_rate == 0) {
+        snprintf(out->connection, sizeof(out->connection), "Connected, no transfer");
+    } else {
+        snprintf(out->connection, sizeof(out->connection), "Connected, %s %" PRIu32 " kB/s",
+                 write_rate >= read_rate ? "writing" : "reading", write_rate >= read_rate ? write_rate : read_rate);
+    }
+}
+
+static void set_advice(screen_t* out, screen_tone_t tone, char const* first, char const* second) {
+    out->tone = tone;
+    snprintf(out->advice[0], sizeof(out->advice[0]), "%s", first);
+    snprintf(out->advice[1], sizeof(out->advice[1]), "%s", second);
+}
+
+// Tell the user whether it is safe to leave, depending on what the host does with the drives
+static void describe_advice(screen_t* out) {
+    bool sdcard      = storages[STORAGE_SDCARD].lun >= 0 && host_drive_in_use(&host, storages[STORAGE_SDCARD].lun);
+    bool internal    = storages[STORAGE_INTERNAL].lun >= 0 && host_drive_in_use(&host, storages[STORAGE_INTERNAL].lun);
+    char const* used = "a drive";
+    if (sdcard && internal) {
+        used = "both drives";
+    } else if (sdcard) {
+        used = "the SD card";
+    } else if (internal) {
+        used = "the internal storage";
+    }
+    char text[48];
+    switch (host_advice(&host, now_ms())) {
+        case HOST_ADVICE_SAFE:
+            set_advice(out, SCREEN_TONE_GOOD, "Safe to leave.", "");
+            break;
+        case HOST_ADVICE_IN_USE:
+            snprintf(text, sizeof(text), "The computer uses %s.", used);
+            set_advice(out, SCREEN_TONE_NORMAL, text, "Eject on the computer before you leave.");
+            break;
+        case HOST_ADVICE_LOST:
+            snprintf(text, sizeof(text), "but it did not eject %s.", used);
+            set_advice(out, SCREEN_TONE_WARNING, "The computer is gone or asleep,", text);
+            break;
+        case HOST_ADVICE_CONFIRM:
+            snprintf(text, sizeof(text), "The computer uses %s!", used);
+            set_advice(out, SCREEN_TONE_WARNING, text, "Press Esc again to leave, data may get lost.");
+            break;
+        case HOST_ADVICE_WAIT_WRITING:
+            set_advice(out, SCREEN_TONE_NORMAL, "The computer is writing.", "Wait until it is done.");
+            break;
+        case HOST_ADVICE_CONNECT:
+        default:
+            set_advice(out, SCREEN_TONE_NORMAL, "Connect the USB cable to a computer.", "");
+            break;
+    }
+}
+
+// Draw the screen if anything changed since it was last drawn
+static void update_screen(screen_t const* screen) {
+    if (screen_drawn && memcmp(screen, &drawn_screen, sizeof(*screen)) == 0) {
         return;
     }
-    render_screen(&state);
-    drawn_state  = state;
+    if (pax_buf_get_width(&fb) > 0) {
+        screen_draw(&fb, screen);
+        blit();
+    } else {
+        ESP_LOGI(TAG, "%s %s", screen->advice[0], screen->advice[1]);
+    }
+    memcpy(&drawn_screen, screen, sizeof(*screen));
     screen_drawn = true;
 }
 
-static void display_message(char const* message) {
-    status_message = message;
-    update_screen();
+static void display_status(void) {
+    screen_t screen;
+    memset(&screen, 0, sizeof(screen));  // Including the padding, for memcmp
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        describe_drive(&storages[i], &screen.drives[i]);
+    }
+    describe_transfers(&screen);
+    describe_advice(&screen);
+    screen.keys = UI_KEYS;
+    update_screen(&screen);
+}
+
+// Show a message instead of the transfers and the advice
+static void display_message(screen_tone_t tone, char const* first, char const* second, char const* keys) {
+    screen_t screen;
+    memset(&screen, 0, sizeof(screen));
+    for (int i = 0; i < STORAGE_COUNT; i++) {
+        describe_drive(&storages[i], &screen.drives[i]);
+    }
+    set_advice(&screen, tone, first, second);
+    screen.keys = keys;
+    update_screen(&screen);
 }
 
 /* Storage ********************************************************************/
 
+// Mount the filesystem for a moment to find out how much room is left
+static void read_free_space(storage_t* storage) {
+    if (bsp_storage_mount(storage->type, "/drive") == ESP_OK) {
+        uint64_t total      = 0;
+        storage->free_known = esp_vfs_fat_info("/drive", &total, &storage->free) == ESP_OK;
+        bsp_storage_unmount(storage->type);
+    }
+}
+
 // Initialize the storage devices for raw access by the USB host, without mounting their filesystems
 static void storage_init(void) {
     if (storages[STORAGE_SDCARD].supported) {
-        display_message("Initializing SD card...");
+        display_message(SCREEN_TONE_NORMAL, "Reading the SD card...", "", "");
+        read_free_space(&storages[STORAGE_SDCARD]);
         esp_err_t res = bsp_storage_initialize_without_mounting(BSP_STORAGE_TYPE_SDCARD);
         if (res == ESP_OK) {
             res = bsp_storage_get_sdcard_handle(&s_card);
@@ -436,12 +473,15 @@ static void storage_init(void) {
         if (res != ESP_OK) {
             ESP_LOGE(TAG, "SD card initialization failed: %s", esp_err_to_name(res));
             s_card = NULL;
+        } else {
+            storages[STORAGE_SDCARD].size = (uint64_t)s_card->csd.capacity * s_card->csd.sector_size;
         }
         storages[STORAGE_SDCARD].state = (s_card != NULL) ? STORAGE_AVAILABLE : STORAGE_UNAVAILABLE;
     }
 
     if (storages[STORAGE_INTERNAL].supported) {
-        display_message("Initializing internal storage...");
+        display_message(SCREEN_TONE_NORMAL, "Reading the internal storage...", "", "");
+        read_free_space(&storages[STORAGE_INTERNAL]);
         esp_err_t res = bsp_storage_initialize_without_mounting(BSP_STORAGE_TYPE_INTERNAL);
         if (res == ESP_OK) {
             res = bsp_storage_get_internal_handle(&s_wl_handle);
@@ -449,6 +489,8 @@ static void storage_init(void) {
         if (res != ESP_OK) {
             ESP_LOGE(TAG, "Internal flash initialization failed: %s", esp_err_to_name(res));
             s_wl_handle = WL_INVALID_HANDLE;
+        } else {
+            storages[STORAGE_INTERNAL].size = wl_size(s_wl_handle);
         }
         storages[STORAGE_INTERNAL].state = (s_wl_handle != WL_INVALID_HANDLE) ? STORAGE_AVAILABLE : STORAGE_UNAVAILABLE;
     }
@@ -536,7 +578,7 @@ static bool is_leave_key(bsp_input_event_t const* event) {
 
 // Finish all writes, give the USB port back to the debug console and restart to the launcher
 static void leave(bool usb_installed) {
-    display_message("Finishing...\nDo not unplug yet");
+    display_message(SCREEN_TONE_WARNING, "Finishing...", "Do not unplug yet.", "");
 
     bool ok = true;
     if (usb_installed) {
@@ -572,11 +614,11 @@ static void leave(bool usb_installed) {
     bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);
 
     if (failed) {
-        display_message("A read or write has failed\nCheck the files on the computer");
+        display_message(SCREEN_TONE_WARNING, "A read or write has failed.", "Check the files on the computer.", "");
     } else if (!ok) {
-        display_message("A drive did not close properly\nCheck it on the computer");
+        display_message(SCREEN_TONE_WARNING, "A drive did not close properly.", "Check it on the computer.", "");
     } else {
-        display_message("Done, safe to unplug\nBack to the launcher...");
+        display_message(SCREEN_TONE_GOOD, "Done, safe to unplug.", "Back to the launcher...", "");
     }
     vTaskDelay(pdMS_TO_TICKS(failed || !ok ? 5000 : 1500));  // Time to read, and for a console to connect
     ESP_LOGI(TAG, "Leaving: read %" PRIu32 " KiB, written %" PRIu32 " KiB, %s", host.sectors_read / 2,
@@ -586,25 +628,6 @@ static void leave(bool usb_installed) {
 }
 
 /******************************************************************************/
-
-// Text for the user, depending on what the host does with the drives
-static char const* advice_message(void) {
-    switch (host_advice(&host, now_ms())) {
-        case HOST_ADVICE_SAFE:
-            return "Safe to leave\nPress Esc to exit";
-        case HOST_ADVICE_IN_USE:
-            return "In use by the computer, eject it there first\nPress Esc to exit";
-        case HOST_ADVICE_LOST:
-            return "Disconnected without an eject\nPress Esc to exit";
-        case HOST_ADVICE_CONFIRM:
-            return "Still in use by the computer!\nPress Esc again to exit anyway";
-        case HOST_ADVICE_WAIT_WRITING:
-            return "The computer is writing\nWait until it is done";
-        case HOST_ADVICE_CONNECT:
-        default:
-            return "Connect to a computer using USB\nPress Esc to exit";
-    }
-}
 
 void app_main(void) {
     gpio_install_isr_service(0);
@@ -751,15 +774,15 @@ void app_main(void) {
     storage_init();
 
     if (s_card == NULL && s_wl_handle == WL_INVALID_HANDLE) {
-        display_message("No storage available\nPress Esc to exit");
+        display_message(SCREEN_TONE_WARNING, "No storage available.", "", UI_KEYS);
         goto wait_for_exit;
     }
 
-    display_message("Starting USB...");
+    display_message(SCREEN_TONE_NORMAL, "Starting USB...", "", "");
 
     res = msc_storage_init();
     if (res != ESP_OK) {
-        display_message("Failed to set up USB storage\nPress Esc to exit");
+        display_message(SCREEN_TONE_WARNING, "Failed to set up USB storage.", "", UI_KEYS);
         goto wait_for_exit;
     }
 
@@ -767,7 +790,7 @@ void app_main(void) {
     res = bsp_usb_device_mode_set(BSP_USB_MODE_DEVICE);
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "Failed to switch USB to device mode: %s", esp_err_to_name(res));
-        display_message("USB device mode not supported\nPress Esc to exit");
+        display_message(SCREEN_TONE_WARNING, "USB device mode not supported.", "", UI_KEYS);
         goto wait_for_exit;
     }
 
@@ -779,7 +802,7 @@ void app_main(void) {
     res                                   = tinyusb_driver_install(&tusb_cfg);
     if (res != ESP_OK) {
         ESP_LOGE(TAG, "TinyUSB driver install failed: %s", esp_err_to_name(res));
-        display_message("Failed to start USB\nPress Esc to exit");
+        display_message(SCREEN_TONE_WARNING, "Failed to start USB.", "", UI_KEYS);
         goto wait_for_exit;
     }
     usb_installed = true;
@@ -787,7 +810,7 @@ void app_main(void) {
 wait_for_exit:
     while (1) {
         if (usb_installed) {
-            display_message(advice_message());
+            display_status();
         }
 
         bsp_input_event_t event;

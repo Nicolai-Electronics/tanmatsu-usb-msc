@@ -120,15 +120,16 @@ typedef enum {
 } storage_state_t;
 
 typedef struct {
-    bsp_storage_type_t type;
-    uint8_t const*     icon_png;
-    uint8_t const*     icon_png_end;
-    bool               supported;  // Supported by the board, the icon is only shown if supported
-    storage_state_t    state;
-    int                lun;        // MSC logical unit number, -1 if not exposed to the USB host
-    pax_buf_t          icon;       // Icon in color
-    pax_buf_t          icon_grey;  // Greyed out icon
-    bool               icon_loaded;
+    bsp_storage_type_t           type;
+    uint8_t const*               icon_png;
+    uint8_t const*               icon_png_end;
+    bool                         supported;  // Supported by the board, the icon is only shown if supported
+    storage_state_t              state;
+    int                          lun;  // MSC logical unit number, -1 if not exposed to the USB host
+    tinyusb_msc_storage_handle_t handle;
+    pax_buf_t                    icon;       // Icon in color
+    pax_buf_t                    icon_grey;  // Greyed out icon
+    bool                         icon_loaded;
 } storage_t;
 
 extern uint8_t const sd64_png_start[] asm("_binary_sd64_png_start");
@@ -450,8 +451,7 @@ static esp_err_t msc_storage_init(void) {
             .fat_fs.do_not_format = true,
             .mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB,
         };
-        tinyusb_msc_storage_handle_t handle = NULL;
-        res                                 = tinyusb_msc_new_storage_sdmmc(&storage_config, &handle);
+        res = tinyusb_msc_new_storage_sdmmc(&storage_config, &storages[STORAGE_SDCARD].handle);
         if (res != ESP_OK) {
             ESP_LOGE(TAG, "Failed to expose SD card over USB: %s", esp_err_to_name(res));
             s_card                         = NULL;
@@ -467,8 +467,7 @@ static esp_err_t msc_storage_init(void) {
             .fat_fs.do_not_format = true,
             .mount_point          = TINYUSB_MSC_STORAGE_MOUNT_USB,
         };
-        tinyusb_msc_storage_handle_t handle = NULL;
-        res                                 = tinyusb_msc_new_storage_spiflash(&storage_config, &handle);
+        res = tinyusb_msc_new_storage_spiflash(&storage_config, &storages[STORAGE_INTERNAL].handle);
         if (res != ESP_OK) {
             ESP_LOGE(TAG, "Failed to expose internal flash over USB: %s", esp_err_to_name(res));
             s_wl_handle                      = WL_INVALID_HANDLE;
@@ -482,6 +481,32 @@ static esp_err_t msc_storage_init(void) {
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+/* Leaving ********************************************************************/
+
+// Finish all writes, give the USB port back to the debug console and restart to the launcher
+static void leave(bool usb_installed) {
+    if (usb_installed) {
+        // Drop off the bus, then wait until the storage worker task has written what the host sent before.
+        // Uninstalling the driver deletes the TinyUSB task: if that task were in the middle of a flash write
+        // the wear levelling lock would stay taken, and bsp_storage_unmount() would wait forever.
+        tud_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(100));
+        for (int i = 0; i < STORAGE_COUNT; i++) {
+            if (storages[i].handle != NULL) {
+                esp_err_t res = tinyusb_msc_delete_storage(storages[i].handle);
+                if (res != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to close storage %d: %s", i, esp_err_to_name(res));
+                }
+            }
+        }
+        tinyusb_driver_uninstall();
+    }
+    bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);
+    bsp_storage_unmount(BSP_STORAGE_TYPE_SDCARD);
+    bsp_storage_unmount(BSP_STORAGE_TYPE_INTERNAL);
+    bsp_device_restart_to_launcher();
 }
 
 /******************************************************************************/
@@ -674,13 +699,7 @@ wait_for_exit:
         bsp_input_event_t event;
         if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(UI_REFRESH_MS)) == pdTRUE) {
             if (event.type == INPUT_EVENT_TYPE_NAVIGATION && event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1) {
-                if (usb_installed) {
-                    tinyusb_driver_uninstall();
-                }
-                bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);
-                bsp_storage_unmount(BSP_STORAGE_TYPE_SDCARD);
-                bsp_storage_unmount(BSP_STORAGE_TYPE_INTERNAL);
-                bsp_device_restart_to_launcher();
+                leave(usb_installed);
             }
         }
     }

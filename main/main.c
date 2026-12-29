@@ -11,6 +11,7 @@
 #include "bsp/storage.h"
 #include "bsp/usb_device.h"
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_types.h"
 #include "esp_log.h"
@@ -455,6 +456,18 @@ static void storage_init(void) {
 
 /* TinyUSB MSC storage ********************************************************/
 
+// The write buffer of esp_tinyusb is not aligned for DMA, so the SDMMC driver copies the data through a buffer of
+// its own. The one of the BSP holds 2 KiB, which makes several write commands of every USB transfer.
+static void use_larger_write_buffer(sdmmc_card_t* card) {
+    void* buffer = heap_caps_malloc(CONFIG_TINYUSB_MSC_BUFSIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (buffer != NULL &&
+        card->host.check_buffer_alignment(card->host.slot, buffer, heap_caps_get_allocated_size(buffer))) {
+        card->host.dma_aligned_buffer = buffer;
+    } else {
+        free(buffer);  // Keep using the buffer of the BSP
+    }
+}
+
 static esp_err_t msc_storage_init(void) {
     // Disable automatic remounting: the storage stays exposed to the USB host and is never
     // mounted (or formatted) by this app when the host disconnects.
@@ -470,6 +483,7 @@ static esp_err_t msc_storage_init(void) {
     // LUNs are assigned in creation order: SD card first, then internal flash
     int lun = 0;
     if (s_card != NULL) {
+        use_larger_write_buffer(s_card);
         const tinyusb_msc_storage_config_t storage_config = {
             .medium.card          = s_card,
             .fat_fs.do_not_format = true,

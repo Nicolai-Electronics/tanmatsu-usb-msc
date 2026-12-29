@@ -14,6 +14,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_types.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -629,7 +630,19 @@ static void leave(bool usb_installed) {
 
 /******************************************************************************/
 
+// The launcher's choice of app survives a panic, so the same app starts again
+static bool restarted_after_crash(void) {
+    esp_reset_reason_t reason = esp_reset_reason();
+    return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT ||
+           reason == ESP_RST_WDT || reason == ESP_RST_CPU_LOCKUP;
+}
+
 void app_main(void) {
+    if (restarted_after_crash()) {
+        bsp_usb_device_mode_set(BSP_USB_MODE_DEBUG);  // The USB mode survives too
+        bsp_device_restart_to_launcher();
+    }
+
     gpio_install_isr_service(0);
 
     esp_err_t res = nvs_flash_init();
